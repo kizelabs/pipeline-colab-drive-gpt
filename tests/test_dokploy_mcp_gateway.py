@@ -28,18 +28,43 @@ class FakeJwks:
 def test_oauth_gate_and_read_only_filtering(monkeypatch):
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(gateway, "_jwks", FakeJwks(private_key.public_key()))
+    monkeypatch.setattr(gateway, "ALLOWED_PROJECT_IDS", frozenset({"project-allowed"}))
+    monkeypatch.setattr(gateway, "ALLOWED_ENVIRONMENT_IDS", frozenset({"environment-allowed"}))
+    monkeypatch.setattr(gateway, "ALLOWED_COMPOSE_IDS", frozenset({"compose-allowed"}))
+    forwarded_calls = []
 
     def upstream(request):
         message = __import__("json").loads(request.content)
-        if message["method"] == "tools/list":
+        method = message["method"]
+        if method == "tools/list":
             result = {"tools": [
-                {"name": "application-list", "annotations": {"readOnlyHint": True}},
+                {"name": "project-all", "annotations": {"readOnlyHint": True}},
+                {"name": "application-search", "annotations": {"readOnlyHint": True}},
                 {"name": "application-deploy", "annotations": {"readOnlyHint": False}},
-                {"name": "environment-list", "annotations": {"readOnlyHint": True}},
+                {"name": "server-all", "annotations": {"readOnlyHint": True}},
             ]}
         else:
-            result = {"content": [{"type": "text", "text": "API key should be hidden"}], "structuredContent": {"apiKey": "leaked", "name": "pipeline"}}
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message.get("id"), "result": result})
+            params = message.get("params", {})
+            forwarded_calls.append(params)
+            if params.get("name") == "project-all":
+                result = {
+                    "content": [{
+                        "type": "text",
+                        "text": __import__("json").dumps({
+                            "success": True,
+                            "data": [
+                                {"projectId": "project-allowed"},
+                                {"projectId": "project-other"},
+                            ],
+                        }),
+                    }],
+                    "structuredContent": {"apiKey": "leaked"},
+                }
+            else:
+                result = {"content": [{"type": "text", "text": "API key should be hidden"}], "structuredContent": {"apiKey": "leaked", "name": "pipeline"}}
+        response = {"jsonrpc": "2.0", "id": message.get("id"), "result": result}
+        event = "event: message\ndata: " + __import__("json").dumps(response) + "\n\n"
+        return httpx.Response(200, content=event, headers={"content-type": "text/event-stream"})
 
     gateway.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     client = TestClient(gateway.app, base_url="https://dokploy-mcp.kizelabs.biz.id")
@@ -56,7 +81,8 @@ def test_oauth_gate_and_read_only_filtering(monkeypatch):
     headers = {"Authorization": f"Bearer {token}"}
     listing = client.post("/mcp", headers=headers, json=request)
     assert listing.status_code == 200
-    assert [tool["name"] for tool in listing.json()["result"]["tools"]] == ["application-list", "environment-list"]
+    listed_payload = __import__("json").loads(listing.text.split("data: ", 1)[1].strip())
+    assert [tool["name"] for tool in listed_payload["result"]["tools"]] == ["project-all", "application-search"]
 
     denied = client.post("/mcp", headers=headers, json={
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -64,10 +90,32 @@ def test_oauth_gate_and_read_only_filtering(monkeypatch):
     })
     assert denied.json()["result"]["isError"] is True
 
-    read = client.post("/mcp", headers=headers, json={
+    denied_unapproved_read = client.post("/mcp", headers=headers, json={
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "application-list", "arguments": {}},
+        "params": {"name": "server-all", "arguments": {}},
+    })
+    assert denied_unapproved_read.json()["result"]["isError"] is True
+
+    denied_other_project = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "application-search", "arguments": {"projectId": "project-other"}},
+    })
+    assert denied_other_project.json()["result"]["isError"] is True
+
+    read = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "project-all", "arguments": {}},
     })
     assert read.status_code == 200
-    assert read.json()["result"]["structuredContent"]["apiKey"] == "[REDACTED]"
+    read_payload = __import__("json").loads(read.text.split("data: ", 1)[1].strip())
+    project_data = __import__("json").loads(read_payload["result"]["content"][0]["text"])
+    assert [item["projectId"] for item in project_data["data"]] == ["project-allowed"]
+    assert read_payload["result"]["structuredContent"]["apiKey"] == "[REDACTED]"
+
+    scoped_search = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "application-search", "arguments": {}},
+    })
+    assert scoped_search.status_code == 200
+    assert forwarded_calls[-1]["arguments"]["projectId"] == "project-allowed"
     assert "Bearer [REDACTED]" in gateway._redact("Bearer fake-token")

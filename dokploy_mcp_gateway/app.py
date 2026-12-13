@@ -22,7 +22,18 @@ SUBJECTS = frozenset(x.strip() for x in os.environ.get("DOKPLOY_OAUTH_SUBJECTS",
 SCOPE = os.environ.get("DOKPLOY_OAUTH_SCOPE", "dokploy.read").strip()
 UPSTREAM = os.environ.get("DOKPLOY_MCP_UPSTREAM", "http://dokploy-mcp:3000/mcp")
 API_KEY = os.environ.get("DOKPLOY_API_KEY", "")
-_SAFE_LIST_NAME = re.compile(r"(?:^|[-_.])list(?:[-_.]|$)", re.IGNORECASE)
+ALLOWED_PROJECT_IDS = frozenset(x.strip() for x in os.environ.get("DOKPLOY_ALLOWED_PROJECT_IDS", "").split(",") if x.strip())
+ALLOWED_ENVIRONMENT_IDS = frozenset(x.strip() for x in os.environ.get("DOKPLOY_ALLOWED_ENVIRONMENT_IDS", "").split(",") if x.strip())
+ALLOWED_COMPOSE_IDS = frozenset(x.strip() for x in os.environ.get("DOKPLOY_ALLOWED_COMPOSE_IDS", "").split(",") if x.strip())
+_SAFE_READ_TOOLS = frozenset({
+    "project-all",
+    "application-search",
+    "environment-byProjectId",
+    "compose-search",
+    "compose-one",
+    "compose-loadServices",
+    "deployment-allByCompose",
+})
 
 
 def validate_config() -> None:
@@ -32,6 +43,10 @@ def validate_config() -> None:
         raise RuntimeError("DOKPLOY OAuth issuer and JWKS must use HTTPS")
     if not SUBJECTS or not SCOPE or not API_KEY:
         raise RuntimeError("OAuth subject, scope, and Dokploy API key must be configured")
+    if not ALLOWED_PROJECT_IDS or not ALLOWED_COMPOSE_IDS:
+        raise RuntimeError("Authorized Dokploy project and Compose IDs must be configured")
+    if not ALLOWED_ENVIRONMENT_IDS:
+        raise RuntimeError("Authorized Dokploy environment IDs must be configured")
     if urlsplit(UPSTREAM).hostname not in {"dokploy-mcp", "localhost"}:
         raise RuntimeError("MCP upstream must be a private service name")
 
@@ -89,6 +104,7 @@ def _redact(value: Any) -> Any:
 
 def _safe_tools(payload: Any) -> Any:
     global _allowed_tools
+    _allowed_tools = set()
     if not isinstance(payload, dict):
         return payload
     result = payload.get("result")
@@ -97,12 +113,105 @@ def _safe_tools(payload: Any) -> Any:
         safe = [
             tool for tool in tools
             if isinstance(tool, dict)
-            and tool.get("annotations", {}).get("readOnlyHint") is True
-            and _SAFE_LIST_NAME.search(str(tool.get("name", "")))
+            and isinstance(tool.get("annotations"), dict)
+            and tool["annotations"].get("readOnlyHint") is True
+            and tool.get("name") in _SAFE_READ_TOOLS
         ]
         _allowed_tools = {str(tool["name"]) for tool in safe}
         result["tools"] = safe
     return payload
+
+
+def _scope_tool_arguments(name: str, arguments: Any) -> dict[str, Any] | None:
+    if not isinstance(arguments, dict):
+        return None
+    scoped = dict(arguments)
+    if name in {"application-search", "compose-search", "environment-byProjectId"}:
+        project_id = scoped.get("projectId")
+        if project_id is None and len(ALLOWED_PROJECT_IDS) == 1:
+            project_id = next(iter(ALLOWED_PROJECT_IDS))
+            scoped["projectId"] = project_id
+        if project_id not in ALLOWED_PROJECT_IDS:
+            return None
+    if name in {"compose-one", "compose-loadServices", "deployment-allByCompose"}:
+        if scoped.get("composeId") not in ALLOWED_COMPOSE_IDS:
+            return None
+    return scoped
+
+
+def _scope_document(document: Any, tool_name: str) -> Any:
+    if not isinstance(document, dict):
+        return document
+    data = document.get("data")
+    if tool_name == "project-all" and isinstance(data, list):
+        document["data"] = [
+            project for project in data
+            if isinstance(project, dict) and project.get("projectId") in ALLOWED_PROJECT_IDS
+        ]
+    elif tool_name == "environment-byProjectId" and isinstance(data, list):
+        document["data"] = [
+            environment for environment in data
+            if isinstance(environment, dict)
+            and (environment.get("environmentId") or environment.get("id")) in ALLOWED_ENVIRONMENT_IDS
+        ]
+    elif tool_name == "environment-byProjectId" and isinstance(data, dict):
+        if (data.get("environmentId") or data.get("id")) not in ALLOWED_ENVIRONMENT_IDS:
+            document["data"] = None
+    elif tool_name in {"application-search", "compose-search"} and isinstance(data, dict):
+        items = data.get("items")
+        if isinstance(items, list):
+            data["items"] = [
+                item for item in items
+                if isinstance(item, dict)
+                and (
+                    item.get("projectId") in ALLOWED_PROJECT_IDS
+                    or item.get("environmentId") in ALLOWED_ENVIRONMENT_IDS
+                )
+            ]
+            data["total"] = len(data["items"])
+    return document
+
+
+def _scope_result(payload: Any, method: str | None, tool_name: str | None) -> Any:
+    if not isinstance(payload, dict):
+        return payload
+    if method == "tools/list":
+        payload = _safe_tools(payload)
+    elif method == "tools/call" and tool_name:
+        result = payload.get("result")
+        if isinstance(result, dict) and isinstance(result.get("structuredContent"), dict):
+            result["structuredContent"] = _scope_document(result["structuredContent"], tool_name)
+        content = result.get("content") if isinstance(result, dict) else None
+        if isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                    continue
+                try:
+                    document = json.loads(item["text"])
+                except (TypeError, ValueError):
+                    continue
+                item["text"] = json.dumps(_scope_document(document, tool_name), separators=(",", ":"))
+    return _redact(payload)
+
+
+def _transform_sse(raw: bytes, method: str | None, tool_name: str | None) -> bytes:
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    transformed = []
+    for line in lines:
+        if line.startswith("data:"):
+            value = line[5:].lstrip()
+            try:
+                payload = json.loads(value)
+            except (TypeError, ValueError):
+                if API_KEY:
+                    value = value.replace(API_KEY, "[REDACTED]")
+                value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", value)
+            else:
+                value = json.dumps(_scope_result(payload, method, tool_name), separators=(",", ":"))
+            transformed.append("data: " + value)
+        else:
+            transformed.append(line)
+    return ("\n".join(transformed) + "\n\n").encode("utf-8")
 
 
 def _rpc_error(message_id: Any, code: int, message: str) -> JSONResponse:
@@ -157,6 +266,7 @@ async def resource_metadata():
 @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
 async def mcp(request: Request):
     message: dict[str, Any] | None = None
+    tool_name: str | None = None
     if request.method == "POST":
         raw = await request.body()
         if len(raw) > 1_048_576:
@@ -170,16 +280,38 @@ async def mcp(request: Request):
             return _rpc_error(None, -32700, "Invalid JSON-RPC")
         if message.get("method") == "tools/call":
             params = message.get("params") or {}
-            name = params.get("name") if isinstance(params, dict) else None
-            if not isinstance(name, str) or name not in _allowed_tools:
+            if not isinstance(params, dict):
                 return JSONResponse({
                     "jsonrpc": "2.0",
                     "id": message.get("id"),
                     "result": {
                         "isError": True,
-                        "content": [{"type": "text", "text": "This gateway currently permits approved read-only listing tools only. Write and deployment tools require a separate approval workflow."}],
+                        "content": [{"type": "text", "text": "Invalid tool call parameters."}],
                     },
                 })
+            tool_name = params.get("name") if isinstance(params, dict) else None
+            if not isinstance(tool_name, str) or tool_name not in _allowed_tools:
+                return JSONResponse({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "This gateway permits approved read-only tools for authorized Dokploy projects only."}],
+                    },
+                })
+            arguments = _scope_tool_arguments(tool_name, params.get("arguments") or {})
+            if arguments is None:
+                return JSONResponse({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "The requested project or Compose resource is outside the authorized scope."}],
+                    },
+                })
+            params["arguments"] = arguments
+            message["params"] = params
+            raw = json.dumps(message, separators=(",", ":")).encode()
         body = raw
     else:
         body = b""
@@ -204,18 +336,19 @@ async def mcp(request: Request):
         key: value for key, value in upstream.headers.items()
         if key.lower() in {"mcp-session-id", "mcp-protocol-version", "retry-after"}
     }
-    if "text/event-stream" in content_type.lower():
+    if "text/event-stream" in content_type.lower() and request.method != "POST":
         return StreamingResponse(upstream.aiter_bytes(), status_code=upstream.status_code, media_type="text/event-stream", headers=response_headers, background=BackgroundTask(upstream.aclose))
     try:
         raw_response = await upstream.aread()
     finally:
         await upstream.aclose()
+    if "text/event-stream" in content_type.lower():
+        raw_response = _transform_sse(raw_response, message.get("method") if message else None, tool_name)
+        return Response(raw_response, status_code=upstream.status_code, media_type="text/event-stream", headers=response_headers)
     if "json" in content_type.lower():
         try:
             payload = json.loads(raw_response)
-            if message and message.get("method") == "tools/list":
-                payload = _safe_tools(payload)
-            payload = _redact(payload)
+            payload = _scope_result(payload, message.get("method") if message else None, tool_name)
             return JSONResponse(payload, status_code=upstream.status_code, headers=response_headers)
         except Exception:
             pass

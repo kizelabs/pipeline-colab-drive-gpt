@@ -1,6 +1,6 @@
 """Authenticated, bounded binary relay. Never handles Colab OAuth tokens."""
 from __future__ import annotations
-import hashlib, hmac, json, mimetypes, os, re, secrets, sqlite3, time, uuid
+import hashlib, hmac, json, mimetypes, os, re, sqlite3, time, uuid
 from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
@@ -75,30 +75,85 @@ class Store:
         with self.connect() as db: r=db.execute('SELECT * FROM artifacts WHERE id=?',(id,)).fetchone()
         require(r is not None,404,'Artifact not found');return dict(r)
     def public(self,r):
-        return {k:r[k] for k in ('id','job','name','size','sha','mime','status','created','drive_id','drive_url','drive_status')}
+        status=r['status']
+        if status=='pending' and r['expires']<now():status='expired'
+        return {'id':r['id'],'job':r['job'],'name':r['name'],'size':r['size'],'sha':r['sha'],'mime':r['mime'],'status':status,'created':r['created'],'expires_at':r['expires'],'drive_id':r['drive_id'],'drive_url':r['drive_url'],'drive_status':r['drive_status']}
     def issue(self,a):
         require(isinstance(a.get('job'),str) and JOB.fullmatch(a['job']),400,'Invalid job identifier')
-        name=a.get('filename'); sha=a.get('sha256'); size=a.get('size_bytes')
+        name=a.get('filename'); sha=a.get('sha256'); size=a.get('size_bytes'); secret_hash=a.get('upload_secret_sha256')
         require(isinstance(name,str) and NAME.fullmatch(name) and '..' not in name and Path(name).suffix.lower() in TYPES,400,'Invalid or unsupported filename')
         require(isinstance(sha,str) and DIGEST.fullmatch(sha),400,'Require SHA-256 hex digest')
+        require(isinstance(secret_hash,str) and DIGEST.fullmatch(secret_hash),400,'Require a client-generated upload secret SHA-256 commitment')
         require(type(size) is int and 0<size<=self.c.max_file,400,'File exceeds limit or size is invalid')
-        id=uuid.uuid4().hex; token=secrets.token_urlsafe(32); expiration=now()+self.c.upload_ttl
+        expiration=now()+self.c.upload_ttl
+        def pending_ticket(id):
+            return {'artifact_id':id,'upload_url':f'{self.c.base}/upload/{id}','upload_secret_sha256':secret_hash,'expires_at':expiration,'size_bytes':size,'sha256':sha,'status':'pending'}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            matches=db.execute('SELECT * FROM artifacts WHERE job=? AND name=? AND size=? AND sha=? ORDER BY created DESC',(a['job'],name,size,sha)).fetchall()
+            for item in matches:
+                row=dict(item); final=self.path(row['id']); partial=self.files/(row['id']+'.part')
+                if final.exists():
+                    require(final.is_file(),409,'Existing artifact path requires operator review')
+                    h=hashlib.sha256()
+                    with final.open('rb') as source:
+                        for chunk in iter(lambda:source.read(1024*1024),b''):h.update(chunk)
+                    if final.stat().st_size!=size or not hmac.compare_digest(h.hexdigest(),sha):
+                        require(False,409,'Existing artifact bytes require operator review')
+                    if row['status']!='ready':db.execute("UPDATE artifacts SET status='ready' WHERE id=? AND status IN ('pending','expired','uploading')",(row['id'],))
+                    return {'artifact_id':row['id'],'size_bytes':size,'sha256':sha,'status':'ready','already_present':True}
+                require(row['status']!='ready',409,'Ready artifact object is missing; operator review required')
+                require(not partial.exists(),409,'Incomplete artifact file requires operator reconciliation')
+                require(row['status']!='uploading',409,'Matching artifact upload is already in progress')
+                if row['status'] in ('pending','expired'):
+                    db.execute("UPDATE artifacts SET ticket_hash=?,expires=?,status='pending' WHERE id=? AND status IN ('pending','expired')",(secret_hash,expiration,row['id']))
+                    return pending_ticket(row['id'])
             total=db.execute("SELECT COALESCE(SUM(size),0) FROM artifacts WHERE status IN ('ready','uploading') OR (status='pending' AND expires>=?)",(now(),)).fetchone()[0]
-            count=db.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+            count=db.execute('SELECT COUNT(*) FROM artifacts').fetchone()[0]
             require(total+size<=self.c.max_total and count<self.c.max_records,409,'Storage quota exceeded')
-            db.execute('INSERT INTO artifacts(id,job,name,size,sha,mime,ticket_hash,expires,status,created) VALUES(?,?,?,?,?,?,?,?,?,?)',(id,a['job'],name,size,sha,TYPES[Path(name).suffix.lower()],digest(token),expiration,'pending',now()))
-        return {'artifact_id':id,'upload_url':f'{self.c.base}/upload/{id}','upload_token':token,'expires_at':expiration,'size_bytes':size,'sha256':sha,'instruction':'Use this one-artifact bearer token only in the upload Authorization header; do not display it to users.'}
-    def claim(self,id,token):
-        r=self.get(id)
-        require(hmac.compare_digest(r['ticket_hash'],digest(token)),401,'Invalid upload authorization')
-        require(r['expires']>=now(),410,'Upload ticket expired')
-        require(r['status']=='pending',409,'Upload already used or in progress')
+            id=uuid.uuid4().hex
+            db.execute('INSERT INTO artifacts(id,job,name,size,sha,mime,ticket_hash,expires,status,created) VALUES(?,?,?,?,?,?,?,?,?,?)',(id,a['job'],name,size,sha,TYPES[Path(name).suffix.lower()],secret_hash,expiration,'pending',now()))
+        return pending_ticket(id)
+
+    def reconcile_expired(self,job):
+        require(isinstance(job,str) and JOB.fullmatch(job),400,'Valid job is required')
+        timestamp=now();expired=[];recovered=[];review=[]
         with self.connect() as db:
-            cur=db.execute("UPDATE artifacts SET status='uploading' WHERE id=? AND status='pending' AND expires>=?",(id,now()))
+            db.execute('BEGIN IMMEDIATE')
+            rows=db.execute("SELECT * FROM artifacts WHERE job=? AND status='pending' AND expires<? ORDER BY created",(job,timestamp)).fetchall()
+            for item in rows:
+                row=dict(item);final=self.path(row['id']);partial=self.files/(row['id']+'.part')
+                if final.exists():
+                    if final.is_file():
+                        h=hashlib.sha256()
+                        with final.open('rb') as source:
+                            for chunk in iter(lambda:source.read(1024*1024),b''):h.update(chunk)
+                        matches=final.stat().st_size==row['size'] and hmac.compare_digest(h.hexdigest(),row['sha'])
+                    else:matches=False
+                    if matches:
+                        cur=db.execute("UPDATE artifacts SET status='ready' WHERE id=? AND status='pending' AND expires<?",(row['id'],timestamp))
+                        if cur.rowcount:recovered.append({'artifact_id':row['id'],'name':row['name'],'size_bytes':row['size'],'sha256':row['sha']})
+                    else:review.append({'artifact_id':row['id'],'name':row['name'],'reason':'final_object_does_not_match_manifest'})
+                elif partial.exists():
+                    review.append({'artifact_id':row['id'],'name':row['name'],'reason':'partial_upload_preserved_for_review'})
+                else:
+                    cur=db.execute("UPDATE artifacts SET status='expired' WHERE id=? AND status='pending' AND expires<?",(row['id'],timestamp))
+                    if cur.rowcount:expired.append({'artifact_id':row['id'],'name':row['name']})
+        return {'job':job,'expired_without_files':expired,'recovered_verified_objects':recovered,'preserved_for_review':review,'files_deleted':0}
+    def claim(self,id,token):
+        require(bool(ID.fullmatch(id)),401,'Invalid upload authorization')
+        token_hash=digest(token)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            item=db.execute('SELECT * FROM artifacts WHERE id=?',(id,)).fetchone()
+            require(item is not None,401,'Invalid upload authorization')
+            row=dict(item)
+            require(hmac.compare_digest(row['ticket_hash'],token_hash),401,'Invalid upload authorization')
+            require(row['expires']>=now(),410,'Upload ticket expired')
+            require(row['status']=='pending',409,'Upload already used or in progress')
+            cur=db.execute("UPDATE artifacts SET status='uploading' WHERE id=? AND ticket_hash=? AND status='pending' AND expires>=?",(id,token_hash,now()))
             require(cur.rowcount==1,409,'Upload unavailable')
-        return r
+        return row
     def state(self,id,status):
         with self.connect() as db: db.execute('UPDATE artifacts SET status=? WHERE id=?',(status,id))
     def path(self,id): return self.files/id
@@ -178,12 +233,14 @@ def create_app(c:Config):
         return FileResponse(store.path(id),media_type=r['mime'],filename=r['name'],content_disposition_type='inline' if r['mime'] in ('audio/mpeg','audio/wav','video/mp4','video/webm','image/png','image/jpeg') else 'attachment')
     def schema(props,required=()):return {'type':'object','properties':props,'required':list(required),'additionalProperties':False}
     st={'type':'string'}; aid={'artifact_id':st}
-    definitions=[('issue_upload','Create a time-limited, single-artifact upload ticket; use it immediately in Colab.',schema({'job':st,'filename':st,'size_bytes':{'type':'integer','minimum':1},'sha256':st},('job','filename','size_bytes','sha256')),False),('get_artifact','Read transfer state and checksum.',schema(aid,aid),True),('list_artifacts','List up to 100 studio transfers, optionally filtered by job.',schema({'job':st}),True),('get_download_link','Mint a private, expiring playback/download capability for an uploaded file.',schema(aid,aid),False)]
+    commitment={'type':'string','pattern':'^[0-9a-f]{64}$','description':'SHA-256 commitment to a random upload secret generated and retained by the Colab runtime. Never send the raw secret to ChatGPT.'}
+    definitions=[('issue_upload','Create or renew an idempotent, single-artifact upload ticket using a Colab-generated secret commitment. The server never returns the upload secret.',schema({'job':st,'filename':st,'size_bytes':{'type':'integer','minimum':1},'sha256':st,'upload_secret_sha256':commitment},('job','filename','size_bytes','sha256','upload_secret_sha256')),False),('get_artifact','Read transfer state and checksum.',schema(aid,aid),True),('list_artifacts','List up to 100 studio transfers, optionally filtered by job.',schema({'job':st}),True),('reconcile_expired_uploads','Expire stale upload tickets for one job without deleting files; verified final objects are recovered as ready and partial or mismatched files are preserved for review.',schema({'job':st},('job',)),False),('get_download_link','Mint a private, expiring playback/download capability for an uploaded file.',schema(aid,aid),False)]
     if c.drive_credentials:definitions.append(('publish_drive','Upload verified artifact to the configured private Drive folder, grant configured readers, verify checksum and permissions.',schema(aid,aid),False))
     tools=[{'name':name,'description':desc,'inputSchema':inp,'annotations':{'readOnlyHint':ro,'destructiveHint':False,'openWorldHint':name=='publish_drive'},'securitySchemes':[{'type':'oauth2','scopes':[c.scope]}] if c.issuer else [{'type':'noauth'}]} for name,desc,inp,ro in definitions]
     def toolcall(name,args):
         if name=='issue_upload':return store.issue(args)
         if name=='list_artifacts':return {'artifacts':store.list(args.get('job'))}
+        if name=='reconcile_expired_uploads':return store.reconcile_expired(args.get('job'))
         if name not in ('get_artifact','get_download_link','publish_drive'):raise HTTPException(404,'Unknown tool')
         id=args.get('artifact_id');require(isinstance(id,str),400,'artifact_id required')
         if name=='get_artifact':return store.public(store.get(id))

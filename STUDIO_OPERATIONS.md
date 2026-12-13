@@ -27,7 +27,7 @@ For a lost response, prepare a fresh secret and issue the same manifest again. T
 
 After upload, use `get_artifact` to confirm status, size and SHA-256. Use `get_download_link` for a short-lived private URL; verify a complete download and a `Range` response before sharing it. The signed URL is a temporary capability. It is not itself proof that ChatGPT will create a native media attachment.
 
-## Google Drive publisher configuration
+## One-time Google Drive owner consent
 
 The publisher is conditional on valid server-side configuration:
 
@@ -37,18 +37,27 @@ STUDIO_DRIVE_READERS=<approved reader accounts>
 STUDIO_DRIVE_CREDENTIALS=/run/secrets/studio-drive-oauth.json
 ```
 
-Obtain a separate owner-authorized offline Google OAuth grant for the Drive API. Do not copy a ChatGPT connector token or a Colab token. Store the JSON outside Git and mount it read-only into the Pipeline container. The service expects a mode-restricted file with `client_id`, `client_secret` when required, and `refresh_token`. Confirm that the grant can add children to the existing folder before deploying it. Use the least-privileged scope that can write to that folder; do not broaden scopes or make the folder public to work around a permission error.
+`scripts/drive_picker_setup.py` is the implemented one-time owner-side Picker flow. Run it on the owner's computer, not on the VPS. It listens only on `127.0.0.1`, uses an installed-app OAuth client with authorization code + PKCE S256, requests `drive.file` and offline consent, and opens Picker so the owner explicitly selects the existing folder. The helper verifies the exact configured folder ID, owner, write capability, and absence of broad sharing. It writes only `client_id`, `client_secret`, and `refresh_token` to a new mode-0600 JSON file in a mode-0700 directory outside the repository. OAuth codes are removed from the browser URL by redirect; local HTTP access logging is disabled. The browser receives only the short-lived access token needed by Picker and the restricted API key; refresh credentials never enter page content, session cookies, logs, Git, or ChatGPT.
 
-For the existing Deliverables folder, Google's recommended `drive.file` scope is least privilege, but it only covers files the app creates or files the user explicitly opens/shares with the app through a Picker or equivalent selection flow. The gateway currently has no Picker UI, so an ordinary offline consent with `drive.file` alone does not prove access to this pre-existing folder. Add a one-time owner-side Picker selection flow for that folder before issuing the grant. If that cannot be provided, stop and review a broader `drive` scope; Google classifies it as restricted and requires the applicable OAuth verification. Do not silently switch to it.
+Owner setup:
 
-Consent procedure once the owner-side selection flow and OAuth client exist:
+1. In the same Google Cloud project, enable the Google Drive API and Google Picker API. Create a **Desktop app** OAuth client, configure its consent screen with the authorized owner account, and create a browser API key restricted to the loopback origin `http://127.0.0.1:8765/*` and Google's Picker origin `https://docs.google.com/*`; restrict that key to the Picker and Drive APIs. Use that project's numeric project number for Picker's App ID.
+2. On the owner's computer, install the pinned helper dependencies in a private virtual environment and create the private config directory:
 
-1. In the Google Cloud project for the dedicated publisher client, enable the Drive API and configure the OAuth consent screen. Register the callback URI used by that flow exactly; the redirect URI must match the OAuth client configuration.
-2. Start the standard OAuth authorization-code flow for `kizelabs@gmail.com`, request `https://www.googleapis.com/auth/drive.file`, and use `access_type=offline`, `prompt=consent`, a fresh unpredictable `state`, and the exact registered redirect URI. In the same flow, use Google Picker to select the existing private Deliverables folder.
-3. Exchange the returned code on the trusted authorization service. Store the resulting `client_id`, `client_secret` if required, and `refresh_token` directly in Dokploy's server-side secret configuration, then mount the JSON read-only at `/run/secrets/studio-drive-oauth.json`. Never paste the authorization code, tokens, or client secret into ChatGPT.
-4. If the consent screen is External and remains in Testing, Google documents that Drive refresh tokens expire after seven days. Publish the consent screen in accordance with Google's requirements before relying on the grant for ongoing publishing; a restricted `drive` scope also requires the applicable verification.
+   ```bash
+   python3 -m venv ~/.venvs/studio-drive-setup
+   ~/.venvs/studio-drive-setup/bin/pip install -r requirements-drive-setup.txt
+   install -d -m 700 ~/.config/studio-transfer-gateway
+   cp scripts/drive-picker-config.example.json ~/.config/studio-transfer-gateway/drive-picker-config.json
+   chmod 600 ~/.config/studio-transfer-gateway/drive-picker-config.json
+   ```
 
-Google documentation: [OAuth web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server), [Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), [uploading into a folder](https://developers.google.com/workspace/drive/api/guides/folder), and [refresh-token expiration](https://developers.google.com/identity/protocols/oauth2#expiration).
+   Replace every placeholder locally, set the exact existing Deliverables folder ID, and keep the file out of Git. Never send its contents through ChatGPT.
+3. Run `~/.venvs/studio-drive-setup/bin/python scripts/drive_picker_setup.py --config ~/.config/studio-transfer-gateway/drive-picker-config.json`. Complete Google Sign-In as the authorized folder owner and select the exact configured Deliverables folder. On success, the helper creates `~/.config/studio-transfer-gateway/studio-drive-oauth.json` and exits. It refuses to overwrite existing credentials.
+4. In Dokploy, add that generated JSON as a server-side secret and mount it read-only at `/run/secrets/studio-drive-oauth.json`. Set `STUDIO_DRIVE_CREDENTIALS` to that path, `STUDIO_DRIVE_FOLDER` to the same folder ID, and `STUDIO_DRIVE_READERS` to the approved reader accounts. Keep the folder private and preserve its existing contents.
+5. After an authorized deployment, verify `publish_drive` appears in authenticated MCP discovery. Publish a known artifact, then check its byte count, checksum, and individual reader permissions. Do not claim live publishing until that test succeeds.
+
+The helper dependency pins are in `requirements-drive-setup.txt`; `requirements-dev.txt` includes them for local testing. Google documents the [installed-app OAuth flow](https://developers.google.com/identity/protocols/oauth2/native-app), [Picker setup](https://developers.google.com/picker/guides/overview), [Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), [uploading into a folder](https://developers.google.com/workspace/drive/api/guides/folder), and [refresh-token expiration](https://developers.google.com/identity/protocols/oauth2#expiration). An external consent screen left in Testing causes Drive refresh tokens to expire after seven days; follow Google's consent-screen publishing and verification requirements before relying on a long-lived grant.
 
 `publish_drive` appears in MCP discovery only when the publisher has both credentials and a destination. After publishing, verify the Drive file size/checksum and each approved reader permission. Keep the existing `Deliverables` folder and all previous contents.
 
@@ -66,7 +75,7 @@ Google documentation: [OAuth web-server flow](https://developers.google.com/iden
 | Authenticated Pipeline tool call | `list_artifacts` succeeded after the Pipeline connection was reauthenticated. |
 | Dokploy discovery and write boundary | Application search returned zero results. Project data identifies `Transfer Gateway`. Read-only SSH inspection confirmed the live container, health, TLS route, image ID and persistent data bind. The stored Compose record is stale (`idle`, zero deployment records, older image tag, no tracked mounts). Every Dokploy connection has only `dokploy.read`; `compose.update` was rejected by the read-only gateway policy. |
 | Drive access | The connected owner can access the private Deliverables folder and existing Edge TTS outputs. The five output/QA files have individual reader permissions for the approved owner/viewer accounts. The parent folders remain owner-only; no broader folder sharing was added. |
-| Local tests | `14 passed` with isolated test-only Dokploy IDs and credentials in a temporary virtual environment; one AnyIO deprecation warning was reported. |
+| Local tests | `21 passed` with isolated test-only Dokploy IDs and credentials in a temporary virtual environment; one AnyIO deprecation warning was reported. The new local Picker helper tests use mocked Google responses; they do not constitute live owner consent. |
 
 ## Pending `VOICE-CHARACTER-001` records
 
@@ -102,7 +111,7 @@ Google Drive metadata and file-reference downloads succeeded. The Drive SHA-256 
 - The live MCP tool list lacks `publish_drive`. The Dokploy Transfer Gateway record has no Drive settings or secret mount and reports `idle` with no deployments; the live endpoint is nevertheless healthy. Do not overwrite or redeploy this record until its running service and persistent storage are identified.
 - The original runtime is unavailable. A new Free-tier CPU runtime passed compile/FFmpeg/health smoke checks, but no new media has yet been transferred through the Pipeline gateway. Existing Drive metadata/reference downloads verify the archived source files, not the gateway transfer path.
 - Pipeline calls work after reauthentication. ColabGPU is connected and reports the Free tier, but no runtime is currently available. The earlier isolated acceptance runtime passed its smoke checks and has expired.
-- The live gateway has no `STUDIO_DRIVE_*` settings or credential mount, and live MCP discovery lacks `publish_drive`. The Drive copies and viewer permissions already exist, but the gateway's server-side publisher remains unconfigured. The connected Drive app's delegated token cannot be copied into the gateway; a separate owner-authorized offline OAuth grant must be delivered through a secure server-side path.
+- The live gateway has no `STUDIO_DRIVE_*` settings or credential mount, and live MCP discovery lacks `publish_drive`. The Drive copies and viewer permissions already exist, but the gateway's server-side publisher remains unconfigured. The connected Drive app's delegated token cannot be copied into the gateway. The owner must configure the local helper and complete Google consent, then install the generated JSON through Dokploy's server-side read-only secret mount.
 - The live MCP tool schema does not accept the upload-secret commitment implemented in the local source. Authenticated binary transfer and safe reconciliation therefore remain unverified until the approved new gateway is deployed and ChatGPT refreshes the tool schema.
 - The current Dokploy connection cannot update Compose or deploy. Before attempting a release, obtain an explicitly scoped write-enabled Dokploy authorization for this project and its `Transfer Gateway` Compose service. Do not substitute direct Docker deployment for that required authorization.
 - The earlier approved Dokploy API-key cleanup remains unverified: the Dokploy web dashboard previously failed to load, and no API-key inventory is available through the current read-only MCP connection.

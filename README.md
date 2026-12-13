@@ -26,7 +26,7 @@ The URL can be opened and played by a browser without requesting an access grant
 - `studio_gateway/drive.py`: optional owner-authorized Drive API publishing; pre-generated file ID for retries, resumable session/chunk upload, exact checksum verification, private destination checks, verified account grants. Tests use a mocked Drive API, not live credentials.
 - `scripts/colab_push.py`: stdlib-only manifest, kernel-local secret generation and streaming uploader. It pins uploads to the Pipeline HTTPS host, verifies TLS by default and refuses redirects. No GPU is required for audio transfer.
 - `tests/`: 14 local tests, including idempotent tickets, stale-ticket reconciliation, untrusted-host rejection, and a loopback HTTP transfer with a generated video fixture.
-- `Dockerfile`, `Caddyfile.example`, `.env.example`: deployment templates; no credentials.
+- `Dockerfile`, `compose.production.yaml`, `Caddyfile.example`, `.env.example`: deployment templates; production Compose preserves the existing `/data` bind and external Traefik network; no credentials.
 - `STUDIO_INTEGRATION.md`: studio operating protocol.
 
 ## Local development

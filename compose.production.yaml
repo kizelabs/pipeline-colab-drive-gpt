@@ -1,0 +1,36 @@
+services:
+  gateway:
+    image: studio-transfer-gateway:oauth-team
+    env_file:
+      - /var/lib/studio-transfer-gateway/gateway.env
+    environment:
+      STUDIO_DATA: /data
+    volumes:
+      - /var/lib/studio-transfer-gateway/data:/data
+    networks:
+      - dokploy-network
+    restart: unless-stopped
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.studio-pipeline-gateway.entrypoints: websecure
+      traefik.http.routers.studio-pipeline-gateway.rule: Host(`pipeline.kizelabs.biz.id`)
+      traefik.http.routers.studio-pipeline-gateway.tls.certresolver: letsencrypt
+      traefik.http.services.studio-pipeline-gateway.loadbalancer.server.port: "8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen(urllib.request.Request(
+          'http://127.0.0.1:8080/healthz',
+          headers={'Host':'pipeline.kizelabs.biz.id'}), timeout=3).close()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  dokploy-network:
+    external: true

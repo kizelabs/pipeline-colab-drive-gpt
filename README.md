@@ -4,12 +4,13 @@ A single-owner, authenticated binary transfer relay for Colab render and audio a
 
 ## Why a push relay?
 
-Colab's runtime file endpoint requires a short-lived token in an HTTP header. The relay accepts a bounded, one-artifact upload from the Colab kernel using a single-use relay ticket. Drive credentials stay on the server, and binary data stays out of model context. The HTTPS relay must be reachable from both Colab and the MCP client.
+The relay accepts bounded, one-artifact uploads from Colab. Colab generates a random upload secret in its kernel and sends only the secret's SHA-256 commitment to MCP; the raw secret stays in Colab memory and is stored only as a hash on the server. Drive credentials stay on the server, and binary data stays out of model context. The HTTPS relay must be reachable from both Colab and the MCP client.
 
 ```
 ChatGPT / Codex                       user-owned VPS
-  |-- MCP: issue_upload -------------> authenticated relay
-  |<- one-artifact upload ticket -----|         |
+  |-- MCP: issue_upload (manifest + -> authenticated relay
+  |   secret commitment)              |         |
+  |<- artifact ID, fixed URL, expiry -|         |
   |-- Colab execute_code + ticket --> Colab     |
                                        |-- HTTPS PUT (raw bytes) --> relay
   |-- MCP: get_artifact -------------> checksum-verified object
@@ -21,11 +22,11 @@ The URL can be opened and played by a browser without requesting an access grant
 
 ## What's included
 
-- `studio_gateway/app.py`: bounded raw HTTP uploads, SHA-256 and length verification, one-time token claims, SQLite metadata, atomic finalization, signed downloads with HTTP Range support, single-owner JWT access control, minimal stateless MCP JSON-RPC transport.
+- `studio_gateway/app.py`: bounded raw HTTP uploads, SHA-256 and length verification, single-use capability claims, idempotent upload reservations, SQLite metadata, atomic finalization, signed downloads with HTTP Range support, single-owner JWT access control, minimal stateless MCP JSON-RPC transport.
 - `studio_gateway/drive.py`: optional owner-authorized Drive API publishing; pre-generated file ID for retries, resumable session/chunk upload, exact checksum verification, private destination checks, verified account grants. Tests use a mocked Drive API, not live credentials.
-- `scripts/colab_push.py`: stdlib-only file manifest and streaming uploader. No GPU required for audio transfer.
-- `tests/`: nine local tests, including a loopback HTTP transfer with a generated video fixture.
-- `Dockerfile`, `Caddyfile.example`, `.env.example`: deployment templates; no credentials.
+- `scripts/colab_push.py`: stdlib-only manifest, kernel-local secret generation and streaming uploader. It pins uploads to the Pipeline HTTPS host, verifies TLS by default and refuses redirects. No GPU is required for audio transfer.
+- `tests/`: 14 local tests, including idempotent tickets, stale-ticket reconciliation, untrusted-host rejection, and a loopback HTTP transfer with a generated video fixture.
+- `Dockerfile`, `compose.production.yaml`, `Caddyfile.example`, `.env.example`: deployment templates; production Compose preserves the existing `/data` bind and external Traefik network; no credentials.
 - `STUDIO_INTEGRATION.md`: studio operating protocol.
 
 ## Local development
@@ -71,35 +72,41 @@ The planned studio MCP endpoint is `https://pipeline.kizelabs.biz.id/mcp`. In Do
 
 | Tool | Input | Result |
 |---|---|---|
-| issue_upload | job, filename, size_bytes, sha256 | opaque artifact_id, scoped upload URL/token, expiry |
+| issue_upload | job, filename, size_bytes, sha256, upload_secret_sha256 | opaque artifact_id, fixed upload URL, expiry; no raw capability |
 | get_artifact | artifact_id | transfer status and expected hash/size |
 | list_artifacts | optional job | last 100 metadata entries |
+| reconcile_expired_uploads | job | marks expired empty tickets; recovers verified final objects; preserves partial or mismatched files for review |
 | get_download_link | artifact_id | fresh signed URL and expiry for ready artifact |
 | publish_drive | artifact_id | optional; verified private Drive link and metadata |
 
-All five require the owner identity (local tests use the local API key). `issue_upload` and `get_download_link` return sensitive, narrowly scoped capabilities. Do not print upload tokens or paste them into user-visible text; use them only in the Colab transfer call. Do not reuse an expired ticket. A successfully uploaded object cannot be overwritten. A failed hash check permits a retry until ticket expiry. Each object must have a known byte count and hash. Default max artifact is 2 GiB, reserved/ready bytes 10 GiB, 1000 metadata records; configure to suit available storage. Expired pending tickets do not reserve data bytes but count toward record cap. Clean up and rotate storage explicitly; no hidden scheduled job is created. With service stopped, admin can archive verified Drive copies, remove corresponding object files and SQLite rows, or clear expired pending rows; never delete in-flight or unverified objects. A crashed upload/publish may require operator recovery (inspect `.part`, final file/hash, and Drive ID before resetting status). This is a single-owner prototype, not a hardened multi-tenant SaaS.
+The five base tools require the owner identity (local tests use the local API key); `publish_drive` appears only when Drive credentials and a destination are configured. Health checks, OAuth resource metadata and MCP tool discovery are public metadata; every tool call and artifact transfer is authenticated. `issue_upload` returns no bearer secret. The Colab kernel retains its secret locally and uses it only for one PUT to the fixed Pipeline origin. A repeat request for the same job, filename, size and hash reuses the artifact record; an already verified object is returned as ready. Existing incomplete files cause an operator-review error and are never deleted by ticket issuance. `reconcile_expired_uploads` changes ticket metadata only: it deletes no files, recovers a final object only after exact size/SHA verification, and preserves partial or mismatched objects for review. `get_download_link` returns a short-lived signed URL; treat it as private while it is valid.
+
+Each object must have a known byte count and hash. Defaults are 2 GiB per artifact, 10 GiB total reserved/ready bytes, 1000 metadata records and a 30-minute upload ticket. Expired pending tickets do not reserve data bytes but count toward the record cap. Do not delete in-flight or unverified objects. A crashed upload or publish may require operator recovery after inspecting the `.part` file, final file/hash and Drive ID. This is a single-owner prototype, not a hardened multi-tenant SaaS.
 
 ## Colab transfer
 
-After rendering/encoding or TTS generation, compute manifest locally in Colab using `file_manifest(path)`, call `issue_upload`, then execute the contents of `scripts/colab_push.py` and:
+Run the uploader definitions in `scripts/colab_push.py` in the same Colab kernel that has the source file. Prepare the request locally, call `issue_upload` with the returned manifest and commitment, then pass its structured result to `push`:
 
 ```python
-# ticket is the actual structured MCP tool result; never print it.
-result = push('/content/studio-edge-tts-audition/voiceover.mp3', ticket)
+path = '/content/studio-edge-tts-audition/voiceover.mp3'
+intent = prepare_upload(path, 'EDGE-TTS-AUDITION-001')
+# Pass intent to MCP issue_upload. It contains no raw upload secret.
+ticket = issue_upload_result  # structuredContent from the MCP tool call
+result = push(path, ticket)
 print({k: result[k] for k in ('id','name','size','sha','status')})
 ```
 
-Verify `status=ready`, size and SHA-256; call `get_download_link` and provide only the actual returned link. Repeat with WAV, SRT, QA JSON, final MP4 and complete ZIP. If Colab runtime has expired, state that, regenerate only with permission/appropriate production brief, and do not claim the original bytes were recovered. Network interruption may require restarting the upload (single PUT) with the same ticket if not committed; for very large assets use verified independently packaged segments or add a tested chunked relay protocol. Drive publishing itself uses resumable upload sessions.
+Verify `status=ready`, size and SHA-256; call `get_download_link` and provide only the actual returned link. Repeat with WAV, SRT, QA JSON, final MP4 and complete ZIP. A repeated issue call rotates the commitment for the same pending artifact ID; if the runtime kernel was lost, call `prepare_upload` again to create a new secret and then retry the same manifest. If Colab runtime has expired, state that; do not claim original bytes were recovered. Network interruption may require a retry with the current ticket if not committed. Drive publishing uses resumable upload sessions.
 
 ## Optional permanent Google Drive delivery
 
-Use separate **user-authorized** Google Drive OAuth credentials stored only on the relay host, not inside Colab and not in Git. Enable Drive API in the authorized project. Use the least privilege that actually gives write access to the target folder. `drive.file` does not automatically grant access to arbitrary existing folders; use a supported file-selection/app-created-folder flow or explicitly authorize broader scope after reviewing the implications. Service accounts cannot own personal My Drive files; do not substitute an unverified service account setup.
+Use separate **user-authorized** Google Drive OAuth credentials stored only on the relay host, not inside Colab and not in Git. The owner-side setup helper in `scripts/drive_picker_setup.py` uses Google Picker with the least-privilege `drive.file` scope to authorize the exact existing Deliverables folder. It binds only to loopback, verifies folder ownership/write access/privacy, and creates a mode-0600 refresh-token file outside the repository. Follow the setup steps and Google Cloud API-key restrictions in [STUDIO_OPERATIONS.md](STUDIO_OPERATIONS.md); never send the filled config or generated credential file through ChatGPT.
 
-Obtain an offline user grant through the standard Google OAuth flow on the user's authorized computer. Store `client_id`, `client_secret` if required, and `refresh_token` in a mode-0600 JSON file outside the project. Set `STUDIO_DRIVE_CREDENTIALS` to its path, `STUDIO_DRIVE_FOLDER` to a private folder the grant can write to, and `STUDIO_DRIVE_READERS` to the authorized recipients' email addresses. Check the folder owner, write access, and inherited permissions before enabling the publisher. It uploads files with job-prefixed names, verifies their checksums, and grants access to the configured readers. Recipients open the links while signed in to a granted account.
+Install the generated JSON as a read-only Dokploy secret at `/run/secrets/studio-drive-oauth.json`. Set `STUDIO_DRIVE_CREDENTIALS` to that path, `STUDIO_DRIVE_FOLDER` to the same private folder ID, and `STUDIO_DRIVE_READERS` to the authorized recipients' email addresses. After deployment, verify `publish_drive` discovery, publish a known artifact, check its checksum, and confirm each intended reader can access it while the parent folder stays private.
 
 ## Security and scope
 
-Use only your own studio artifacts; no arbitrary fetch URL, file-system path supplied by the client, arbitrary shell execution, or third-party file hosting. Restrict trusted issuer/subject. Keep credentials separate, protect and rotate signing secrets, review data retention, and ensure Colab use complies with service restrictions. This project does not keep free runtimes alive or consume credits. The relay does not solve upstream Colab OAuth expiry. External deployment, real IdP consent, remote transfer, Drive publishing, and native attachment ingestion are all outstanding tests.
+Use only your own studio artifacts; no arbitrary fetch URL, file-system path supplied by the client, arbitrary shell execution, or third-party file hosting. Restrict trusted issuer/subject. Keep credentials separate, protect and rotate signing secrets, review data retention, and ensure Colab use complies with service restrictions. This project does not keep free runtimes alive or consume credits. The relay does not solve upstream Colab OAuth expiry. Current live endpoint checks and remaining production gaps are recorded in [STUDIO_OPERATIONS.md](STUDIO_OPERATIONS.md); local unit tests do not substitute for live transfer, Drive permission, or native attachment tests.
 
 ## References
 

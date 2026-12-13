@@ -1,0 +1,10 @@
+{
+  "installed": {
+    "client_id": "REPLACE_WITH_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+    "client_secret": "REPLACE_WITH_DESKTOP_OAUTH_CLIENT_SECRET"
+  },
+  "picker_api_key": "REPLACE_WITH_ORIGIN_AND_API_RESTRICTED_PICKER_KEY",
+  "project_number": "REPLACE_WITH_GOOGLE_CLOUD_PROJECT_NUMBER",
+  "owner_email": "owner@example.com",
+  "expected_folder_id": "REPLACE_WITH_PRIVATE_DELIVERABLES_FOLDER_ID"
+}

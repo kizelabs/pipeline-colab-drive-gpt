@@ -1,0 +1,4 @@
+-r requirements.txt
+Authlib==1.9.11
+httpx2==2.14.0
+itsdangerous==2.2.0

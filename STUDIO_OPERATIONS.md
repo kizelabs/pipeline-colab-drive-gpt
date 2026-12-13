@@ -1,13 +1,15 @@
 # AI Film n Motion Studio — operations and validation
 
-Last verified: 2026-12-14 (Asia/Jakarta). This status combines live endpoint checks, connected Dokploy/Drive reads, and local tests. Local source changes described below have not been deployed.
+Last verified: 2026-12-14 (Asia/Jakarta). This status combines live endpoint checks, connected service reads, and local tests. Source changes in commit `f38591162f9273d9571eb28c7cfa67b0bc82d466` have not been deployed.
 
 ## Verified architecture
 
 - Pipeline MCP endpoint: `https://pipeline.kizelabs.biz.id/mcp`.
 - OAuth issuer: `https://auth.kizelabs.biz.id/oidc`; resource audience is `https://pipeline.kizelabs.biz.id/mcp`; required MCP scope is `studio.transfer`.
 - The live transfer service is reachable at the Pipeline domain over HTTPS. Health and protected-resource metadata are separate from authenticated transfer tools.
-- Dokploy exposes the `AI Film Studio Pipeline` project as Compose services, not an Application. The project contains `Kizelabs Dokploy MCP` and `Transfer Gateway`. The Dokploy API record says `Transfer Gateway` is idle with no deployment history, but read-only SSH inspection confirmed a healthy live container named `ai-film-studio-pipeline-transfer-gateway-5hx7fg-gateway-1`. It uses image `studio-transfer-gateway:oauth-team` (image ID `7be21313fa9e`), routes `pipeline.kizelabs.biz.id` through Traefik's `websecure`/`letsencrypt`, and bind-mounts `/var/lib/studio-transfer-gateway/data` at `/data`. The Dokploy Compose file currently resolves to the older image tag `studio-transfer-gateway:7dfbf77`; redeploying that stale record could roll back the live gateway. No server-side mutation was made.
+- Dokploy exposes the `AI Film Studio Pipeline` project as Compose services, not an Application. The project contains `Kizelabs Dokploy MCP` and `Transfer Gateway`. The Dokploy API record says `Transfer Gateway` is idle with no deployment history, but read-only SSH inspection confirmed a healthy live container named `ai-film-studio-pipeline-transfer-gateway-5hx7fg-gateway-1`. It uses image `studio-transfer-gateway:oauth-team` (image ID `7be21313fa9e`), routes `pipeline.kizelabs.biz.id` through Traefik's `websecure`/`letsencrypt`, and bind-mounts `/var/lib/studio-transfer-gateway/data` at `/data`. The Dokploy Compose file currently resolves to the older image tag `studio-transfer-gateway:7dfbf77`; redeploying that stale record could roll back the live gateway.
+- The new source image was built on the VPS as `studio-transfer-gateway:hardening-f385911` (image ID `fb085d5b7d64733195aaae586d29149546096d325b2348929d9dc90699572b86`) and smoke-tested in an isolated container. The existing `oauth-team` tag was restored to the original `7be21313fa9e` image. The production container and `/data` volume were not restarted or changed. A root-only environment file and pre-change image, Compose, SQLite, and object-store backups are present on the VPS; no secret values were included in diagnostics.
+- Dokploy OAuth permissions were inspected: all four available connections grant only `dokploy.read`. A Compose update attempt was rejected by the Dokploy MCP gateway with `This gateway permits approved read-only tools for authorized Dokploy projects only.` No deployment occurred.
 - Google Drive is connected as the owner account. The existing `Deliverables/EDGE-TTS-TEST-001` subfolder contains the original audition outputs. Google Drive's stored SHA-256 checksums match the QA report for the MP3, WAV, SRT and ZIP. Each of those files, plus `qa.json`, has individual reader permissions for the owner and the three authorized viewer accounts; the parent folders remain private. The files were downloaded through Google Drive's file-reference flow without bringing binary content into model context.
 
 ## Upload procedure
@@ -44,16 +46,16 @@ Obtain a separate owner-authorized offline Google OAuth grant for the Drive API.
 | Check | Observed result |
 |---|---|
 | DNS and origin | Pipeline resolves to `168.110.214.200`. |
-| TLS | OpenSSL verification returned `OK`; TLS 1.3 negotiated for the Pipeline host. Curl reported TLS verify result `0`. |
+| TLS | OpenSSL received three certificates and returned `Verification: OK` / `Verify return code: 0 (ok)` for `pipeline.kizelabs.biz.id`; issuer is Let's Encrypt YR1. Python HTTPS requests also succeeded with the system trust store. |
 | `GET /healthz` | HTTP 200. |
 | `GET /.well-known/oauth-protected-resource/mcp` | HTTP 200; issuer and `studio.transfer` scope match the configured resource. |
 | OIDC discovery | HTTP 200 over verified TLS; issuer, authorization, token and JWKS endpoints are present; PKCE `S256` and `refresh_token` are advertised. An actual refresh-token exchange was not observed. |
-| MCP initialization and `tools/list` | Public metadata responds successfully. The live server currently lists `issue_upload`, `get_artifact`, `list_artifacts`, and `get_download_link`; `publish_drive` is absent. |
+| MCP initialization and `tools/list` | `initialize` returned HTTP 200 and protocol `2025-03-26`. Live `tools/list` returns `issue_upload`, `get_artifact`, `list_artifacts`, and `get_download_link`; `publish_drive` and the new upload commitment/reconciliation fields are absent. |
 | Unauthenticated MCP tool call | Rejected with `Authentication required` and a protected-resource challenge. The Streamable HTTP response uses HTTP 200 with an MCP `isError` result. |
 | Authenticated Pipeline tool call | `list_artifacts` succeeded after the Pipeline connection was reauthenticated. |
-| Dokploy discovery | Application search returned zero results. Project data identifies `Transfer Gateway`. Read-only SSH inspection confirmed the live container, health, TLS route, image ID and persistent data bind. Dokploy's stored Compose record is stale (`idle`, zero deployment records, older image tag, no tracked mounts); a redeploy through that stale record is unsafe until reconciled. |
+| Dokploy discovery and write boundary | Application search returned zero results. Project data identifies `Transfer Gateway`. Read-only SSH inspection confirmed the live container, health, TLS route, image ID and persistent data bind. The stored Compose record is stale (`idle`, zero deployment records, older image tag, no tracked mounts). Every Dokploy connection has only `dokploy.read`; `compose.update` was rejected by the read-only gateway policy. |
 | Drive access | The connected owner can access the private Deliverables folder and existing Edge TTS outputs. The five output/QA files have individual reader permissions for the approved owner/viewer accounts. The parent folders remain owner-only; no broader folder sharing was added. |
-| Local tests | 14 tests passed with test-only Dokploy environment values; one dependency deprecation warning was reported. |
+| Local tests | `14 passed` with isolated test-only Dokploy IDs and credentials in a temporary virtual environment; one AnyIO deprecation warning was reported. |
 
 ## Pending `VOICE-CHARACTER-001` records
 
@@ -64,11 +66,11 @@ The live Pipeline API returned two pending rows for the same `gadis-character-co
 | 514,627 bytes | `b396d90fee15c2b8e2afb737ba332733a330daff5d5d7f8063a73d4bcb1af054` | 2026-12-13 10:27:48 | no Drive file |
 | 514,627 bytes | `b396d90fee15c2b8e2afb737ba332733a330daff5d5d7f8063a73d4bcb1af054` | 2026-12-13 10:27:37 | no Drive file |
 
-The live API does not return `expires_at`; the records are older than the gateway's 30-minute default upload TTL, but the stale status is still stored as `pending`. The updated local gateway reports such tickets as expired and adds `reconcile_expired_uploads(job)`. That operation marks only expired rows with no final or partial file as expired, promotes a final object only after exact size/SHA verification, and leaves partial or mismatched files untouched for review. It deletes no files. The tool is not yet deployed, so the two production rows have not been reconciled.
+The live API does not return `expires_at`; the records are older than the gateway's 30-minute default upload TTL, but the stale status is still stored as `pending`. A Drive search for the exact MP4 filename returned no result. The updated local gateway reports such tickets as expired and adds `reconcile_expired_uploads(job)`. That operation marks only expired rows with no final or partial file as expired, promotes a final object only after exact size/SHA verification, and leaves partial or mismatched files untouched for review. It deletes no files. The tool is not yet deployed, so the two production rows have not been reconciled.
 
 ## Colab audition and recovered assets
 
-`list_runtimes` returned no pre-existing runtimes. Both `runtimes/studio-voice-character-001` and the original `runtimes/studio-edge-tts-cpu-001` return not found. Under the newly pasted acceptance request, an eligible Free-tier standard CPU runtime `runtimes/studio-e2e-acceptance-cpu-001` was created. C++20 compile/run, FFmpeg 6.1.1, H.264/AAC encoders, and Pipeline health from that runtime passed. The original outputs were recovered from the existing private Drive subfolder `EDGE-TTS-TEST-001`, which is inside `Deliverables`.
+`list_runtimes` currently returns no runtimes. Both `runtimes/studio-voice-character-001` and the original `runtimes/studio-edge-tts-cpu-001` return not found. An eligible Free-tier standard CPU runtime `runtimes/studio-e2e-acceptance-cpu-001` was created earlier; C++20 compile/run, FFmpeg 6.1.1, H.264/AAC encoders, and Pipeline health passed. Its session was closed and the runtime has since expired. No runtime is being kept alive. The original outputs were recovered from the existing private Drive subfolder `EDGE-TTS-TEST-001`, which is inside `Deliverables`.
 
 | File | Size | Drive SHA-256 |
 |---|---:|---|
@@ -88,10 +90,18 @@ Google Drive metadata and file-reference downloads succeeded. The Drive SHA-256 
 - Local upload tests cover exact length, SHA-256, retry/idempotency, single-use authorization, HTTP range responses, and Drive publisher mocks. These do not prove the live transfer or live Drive integration.
 - The live MCP tool list lacks `publish_drive`. The Dokploy Transfer Gateway record has no Drive settings or secret mount and reports `idle` with no deployments; the live endpoint is nevertheless healthy. Do not overwrite or redeploy this record until its running service and persistent storage are identified.
 - The original runtime is unavailable. A new Free-tier CPU runtime passed compile/FFmpeg/health smoke checks, but no new media has yet been transferred through the Pipeline gateway. Existing Drive metadata/reference downloads verify the archived source files, not the gateway transfer path.
-- Pipeline calls work after reauthentication. ColabGPU is connected; the original outputs were recovered from Drive and a new isolated acceptance runtime is available.
-- The live gateway has no `STUDIO_DRIVE_*` settings or credential mount, and live MCP discovery lacks `publish_drive`. The Drive copies and viewer permissions already exist, but the gateway's server-side publisher remains unconfigured.
+- Pipeline calls work after reauthentication. ColabGPU is connected and reports the Free tier, but no runtime is currently available. The earlier isolated acceptance runtime passed its smoke checks and has expired.
+- The live gateway has no `STUDIO_DRIVE_*` settings or credential mount, and live MCP discovery lacks `publish_drive`. The Drive copies and viewer permissions already exist, but the gateway's server-side publisher remains unconfigured. The connected Drive app's delegated token cannot be copied into the gateway; a separate owner-authorized offline OAuth grant must be delivered through a secure server-side path.
+- The live MCP tool schema does not accept the upload-secret commitment implemented in the local source. Authenticated binary transfer and safe reconciliation therefore remain unverified until the approved new gateway is deployed and ChatGPT refreshes the tool schema.
+- The current Dokploy connection cannot update Compose or deploy. Before attempting a release, obtain an explicitly scoped write-enabled Dokploy authorization for this project and its `Transfer Gateway` Compose service. Do not substitute direct Docker deployment for that required authorization.
 - The earlier approved Dokploy API-key cleanup remains unverified: the Dokploy web dashboard previously failed to load, and no API-key inventory is available through the current read-only MCP connection.
 
 ## Rollback
 
-No production service or volume was changed by this validation. The live gateway's persistent bind is `/var/lib/studio-transfer-gateway/data:/data`; preserve it and the active image `studio-transfer-gateway:oauth-team` (`sha256:7be21313fa9e...`) during any future release. The Dokploy record currently points at an older tag and must be updated from the live service configuration before redeployment. The local source edits do not alter the SQLite schema. To revert only the current tracked local edits, run `rtk proxy git restore -- README.md STUDIO_INTEGRATION.md scripts/colab_push.py studio_gateway/app.py tests/test_gateway.py`; to discard the new operations report, run `rtk proxy rm STUDIO_OPERATIONS.md`. These commands do not touch `.serena/` or production. No Drive files or permissions were modified in this validation.
+The live service remains on its original image and persistent bind `/var/lib/studio-transfer-gateway/data:/data`; there is no production release to roll back. The old image is retained as `studio-transfer-gateway:rollback-f385911` and is also tagged `studio-transfer-gateway:oauth-team`. The new image is retained separately as `studio-transfer-gateway:hardening-f385911`. If the old tag ever needs to be restored, the exact alias command is:
+
+```bash
+sudo docker tag studio-transfer-gateway:rollback-f385911 studio-transfer-gateway:oauth-team
+```
+
+This command only restores a local Docker tag; it does not restart a container. Any future redeploy must use an updated, verified Dokploy Compose record through a write-authorized Dokploy connection. Preserve `/var/lib/studio-transfer-gateway/data` and the current container while reconciling the stale record. The pre-change SQLite database, object store, Compose definition, and image are backed up under `/var/lib/studio-transfer-gateway/backups` (SQLite backup is adjacent to the active database). No Drive files or permissions were changed during validation.

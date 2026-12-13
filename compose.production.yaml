@@ -1,6 +1,6 @@
 services:
   gateway:
-    image: studio-transfer-gateway:6e5579b
+    image: studio-transfer-gateway:oauth-team
     env_file:
       - /var/lib/studio-transfer-gateway/gateway.env
     environment:

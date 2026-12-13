@@ -53,7 +53,6 @@ def validate_config() -> None:
 
 validate_config()
 _jwks = jwt.PyJWKClient(JWKS_URL, timeout=5)
-_allowed_tools: set[str] = set()
 
 
 def bearer(request: Request) -> str:
@@ -103,8 +102,6 @@ def _redact(value: Any) -> Any:
 
 
 def _safe_tools(payload: Any) -> Any:
-    global _allowed_tools
-    _allowed_tools = set()
     if not isinstance(payload, dict):
         return payload
     result = payload.get("result")
@@ -117,7 +114,6 @@ def _safe_tools(payload: Any) -> Any:
             and tool["annotations"].get("readOnlyHint") is True
             and tool.get("name") in _SAFE_READ_TOOLS
         ]
-        _allowed_tools = {str(tool["name"]) for tool in safe}
         result["tools"] = safe
     return payload
 
@@ -290,7 +286,11 @@ async def mcp(request: Request):
                     },
                 })
             tool_name = params.get("name") if isinstance(params, dict) else None
-            if not isinstance(tool_name, str) or tool_name not in _allowed_tools:
+            # ChatGPT may cache tool discovery across gateway restarts or route
+            # discovery and calls to different workers. Enforce the pinned,
+            # reviewed read-only allowlist directly instead of relying on
+            # process-local state populated by a prior tools/list request.
+            if not isinstance(tool_name, str) or tool_name not in _SAFE_READ_TOOLS:
                 return JSONResponse({
                     "jsonrpc": "2.0",
                     "id": message.get("id"),

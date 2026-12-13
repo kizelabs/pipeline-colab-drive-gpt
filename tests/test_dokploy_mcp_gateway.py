@@ -79,6 +79,15 @@ def test_oauth_gate_and_read_only_filtering(monkeypatch):
         "exp": 4_102_444_800,
     }, private_key, algorithm="RS256")
     headers = {"Authorization": f"Bearer {token}"}
+
+    # Read-only calls must remain valid when the client has cached tool
+    # discovery and a fresh worker has not seen tools/list yet.
+    cold_start_read = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "project-all", "arguments": {}},
+    })
+    assert cold_start_read.status_code == 200
+
     listing = client.post("/mcp", headers=headers, json=request)
     assert listing.status_code == 200
     listed_payload = __import__("json").loads(listing.text.split("data: ", 1)[1].strip())

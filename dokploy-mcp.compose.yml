@@ -4,7 +4,7 @@ services:
     command: ["sh", "-lc", "npx --yes @dokploy/mcp@0.30.7 --http"]
     environment:
       DOKPLOY_URL: http://dokploy:3000
-      DOKPLOY_API_KEY: ${DOKPLOY_API_KEY:?Set the scoped Dokploy API key in Dokploy server-side variables}
+      DOKPLOY_API_KEY: ${DOKPLOY_API_KEY:-}
       DOKPLOY_TOOL_PRESET: deploy
       DOKPLOY_REDACT_ENV: "true"
       MCP_TRANSPORT: http
@@ -32,7 +32,7 @@ services:
       DOKPLOY_MCP_UPSTREAM: http://dokploy-mcp:3000/mcp
       DOKPLOY_OAUTH_ISSUER: https://auth.kizelabs.biz.id/oidc
       DOKPLOY_OAUTH_JWKS: https://auth.kizelabs.biz.id/oidc/jwks
-      DOKPLOY_OAUTH_SUBJECTS: ${DOKPLOY_OAUTH_SUBJECTS:?Set the approved Logto subject in Dokploy server-side variables}
+      DOKPLOY_OAUTH_SUBJECTS: ${DOKPLOY_OAUTH_SUBJECTS:-}
       DOKPLOY_OAUTH_SCOPE: dokploy.read
     depends_on:
       - dokploy-mcp

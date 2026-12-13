@@ -39,6 +39,17 @@ STUDIO_DRIVE_CREDENTIALS=/run/secrets/studio-drive-oauth.json
 
 Obtain a separate owner-authorized offline Google OAuth grant for the Drive API. Do not copy a ChatGPT connector token or a Colab token. Store the JSON outside Git and mount it read-only into the Pipeline container. The service expects a mode-restricted file with `client_id`, `client_secret` when required, and `refresh_token`. Confirm that the grant can add children to the existing folder before deploying it. Use the least-privileged scope that can write to that folder; do not broaden scopes or make the folder public to work around a permission error.
 
+For the existing Deliverables folder, Google's recommended `drive.file` scope is least privilege, but it only covers files the app creates or files the user explicitly opens/shares with the app through a Picker or equivalent selection flow. The gateway currently has no Picker UI, so an ordinary offline consent with `drive.file` alone does not prove access to this pre-existing folder. Add a one-time owner-side Picker selection flow for that folder before issuing the grant. If that cannot be provided, stop and review a broader `drive` scope; Google classifies it as restricted and requires the applicable OAuth verification. Do not silently switch to it.
+
+Consent procedure once the owner-side selection flow and OAuth client exist:
+
+1. In the Google Cloud project for the dedicated publisher client, enable the Drive API and configure the OAuth consent screen. Register the callback URI used by that flow exactly; the redirect URI must match the OAuth client configuration.
+2. Start the standard OAuth authorization-code flow for `kizelabs@gmail.com`, request `https://www.googleapis.com/auth/drive.file`, and use `access_type=offline`, `prompt=consent`, a fresh unpredictable `state`, and the exact registered redirect URI. In the same flow, use Google Picker to select the existing private Deliverables folder.
+3. Exchange the returned code on the trusted authorization service. Store the resulting `client_id`, `client_secret` if required, and `refresh_token` directly in Dokploy's server-side secret configuration, then mount the JSON read-only at `/run/secrets/studio-drive-oauth.json`. Never paste the authorization code, tokens, or client secret into ChatGPT.
+4. If the consent screen is External and remains in Testing, Google documents that Drive refresh tokens expire after seven days. Publish the consent screen in accordance with Google's requirements before relying on the grant for ongoing publishing; a restricted `drive` scope also requires the applicable verification.
+
+Google documentation: [OAuth web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server), [Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), [uploading into a folder](https://developers.google.com/workspace/drive/api/guides/folder), and [refresh-token expiration](https://developers.google.com/identity/protocols/oauth2#expiration).
+
 `publish_drive` appears in MCP discovery only when the publisher has both credentials and a destination. After publishing, verify the Drive file size/checksum and each approved reader permission. Keep the existing `Deliverables` folder and all previous contents.
 
 ## Live validation snapshot

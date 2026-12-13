@@ -1,0 +1,6 @@
+# Optional standalone proxy example. Dokploy uses its existing Traefik proxy.
+# Restrict direct port 8080 access to loopback/private network.
+# Do not enable URL/query access logs: signed downloads are capabilities.
+pipelline.kizelabs.biz.id {
+    reverse_proxy 127.0.0.1:8080
+}

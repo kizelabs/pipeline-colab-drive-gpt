@@ -1,0 +1,13 @@
+.env
+.env.local
+*.secret.json
+data/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+# Private deployment records and original studio test media.
+/DEPLOY_WITH_CODEX.md
+/QA_REPORT.md
+/TEST_RESULTS.txt
+/tests/fixture.mp4

@@ -55,7 +55,7 @@ def authorized(token: str) -> bool:
         claims = jwt.decode(
             token,
             key,
-            algorithms=["RS256", "ES256"],
+            algorithms=["RS256", "ES256", "ES384"],
             issuer=ISSUER,
             audience=f"{PUBLIC_BASE}/mcp",
             options={"require": ["exp", "iss", "aud", "sub"]},

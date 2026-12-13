@@ -34,6 +34,7 @@ services:
       DOKPLOY_OAUTH_JWKS: https://auth.kizelabs.biz.id/oidc/jwks
       DOKPLOY_OAUTH_SUBJECTS: ${DOKPLOY_OAUTH_SUBJECTS:-}
       DOKPLOY_OAUTH_SCOPE: dokploy.read
+      DOKPLOY_API_KEY: ${DOKPLOY_API_KEY:-}
     depends_on:
       - dokploy-mcp
     networks:

@@ -1,0 +1,66 @@
+services:
+  dokploy-mcp:
+    image: node:22-alpine
+    command: ["sh", "-lc", "npx --yes @dokploy/mcp@0.30.7 --http"]
+    environment:
+      DOKPLOY_URL: http://dokploy:3000
+      DOKPLOY_API_KEY: ${DOKPLOY_API_KEY:?Set the scoped Dokploy API key in Dokploy server-side variables}
+      DOKPLOY_TOOL_PRESET: deploy
+      DOKPLOY_REDACT_ENV: "true"
+      MCP_TRANSPORT: http
+      PORT: "3000"
+    networks:
+      - dokploy-mcp-private
+      - dokploy-network
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: none
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: dokploy_mcp_gateway/Dockerfile
+    environment:
+      DOKPLOY_MCP_PUBLIC_BASE: https://dokploy-mcp.kizelabs.biz.id
+      DOKPLOY_MCP_UPSTREAM: http://dokploy-mcp:3000/mcp
+      DOKPLOY_OAUTH_ISSUER: https://auth.kizelabs.biz.id/oidc
+      DOKPLOY_OAUTH_JWKS: https://auth.kizelabs.biz.id/oidc/jwks
+      DOKPLOY_OAUTH_SUBJECTS: ${DOKPLOY_OAUTH_SUBJECTS:?Set the approved Logto subject in Dokploy server-side variables}
+      DOKPLOY_OAUTH_SCOPE: dokploy.read
+    depends_on:
+      - dokploy-mcp
+    networks:
+      - dokploy-mcp-private
+      - dokploy-network
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      - traefik.http.routers.kizelabs-dokploy-mcp.rule=Host(`dokploy-mcp.kizelabs.biz.id`)
+      - traefik.http.routers.kizelabs-dokploy-mcp.entrypoints=websecure
+      - traefik.http.routers.kizelabs-dokploy-mcp.tls=true
+      - traefik.http.routers.kizelabs-dokploy-mcp.tls.certresolver=letsencrypt
+      - traefik.http.services.kizelabs-dokploy-mcp.loadbalancer.server.port=8080
+    logging:
+      driver: none
+    restart: unless-stopped
+
+networks:
+  dokploy-mcp-private:
+    driver: bridge
+    internal: true
+  dokploy-network:
+    external: true

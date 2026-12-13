@@ -114,7 +114,11 @@ class Store:
 
 
 def create_app(c:Config):
-    c.validate(); store=Store(c); app=FastAPI(title='Studio Transfer Gateway',docs_url=None,redoc_url=None,openapi_url=None);app.state.store=store
+    c.validate()
+    allowed_subjects = frozenset(subject.strip() for subject in c.subject.split(',') if subject.strip())
+    if c.issuer and not allowed_subjects:
+        raise ValueError('OAuth requires at least one allowed subject')
+    store=Store(c); app=FastAPI(title='Studio Transfer Gateway',docs_url=None,redoc_url=None,openapi_url=None);app.state.store=store
     jwks=jwt.PyJWKClient(c.jwks_url,timeout=5) if c.issuer else None
     metadata=f'{c.base}/.well-known/oauth-protected-resource/mcp'
     challenge=f'Bearer resource_metadata="{metadata}", scope="{c.scope}"'
@@ -129,7 +133,7 @@ def create_app(c:Config):
             key=jwks.get_signing_key_from_jwt(tok).key
             claims=jwt.decode(tok,key,algorithms=['RS256','ES256'],issuer=c.issuer,audience=f'{c.base}/mcp',options={'require':['exp','iss','aud','sub']},leeway=5)
             scopes=claims.get('scope',''); scopes=scopes.split() if isinstance(scopes,str) else scopes if isinstance(scopes,list) else []
-            return claims['sub']==c.subject and c.scope in scopes
+            return claims['sub'] in allowed_subjects and c.scope in scopes
         except Exception:return False
     @app.middleware('http')
     async def guards(req,call_next):

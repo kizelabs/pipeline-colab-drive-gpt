@@ -110,12 +110,13 @@ def test_oauth_claim_validation(tmp_path,monkeypatch):
     from types import SimpleNamespace
     key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
     monkeypatch.setattr(jwt.PyJWKClient,'get_signing_key_from_jwt',lambda self,token:SimpleNamespace(key=key.public_key()))
-    c=Config(tmp_path,'https://relay.example.com',secrets.token_urlsafe(48),issuer='https://idp.example.com',jwks_url='https://idp.example.com/jwks',subject='owner')
+    c=Config(tmp_path,'https://relay.example.com',secrets.token_urlsafe(48),issuer='https://idp.example.com',jwks_url='https://idp.example.com/jwks',subject='owner, second-owner')
     client=TestClient(create_app(c),base_url=c.base)
     def auth(**overrides):
         claims={'iss':c.issuer,'aud':c.base+'/mcp','sub':'owner','scope':'studio.transfer','exp':int(time.time())+120}|overrides
         token=jwt.encode(claims,key,algorithm='RS256');r=client.post('/mcp',headers={'Authorization':'Bearer '+token},json={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'list_artifacts','arguments':{}}});return r.json()['result']
     assert auth()['structuredContent']=={'artifacts':[]}
+    assert auth(sub='second-owner')['structuredContent']=={'artifacts':[]}
     for overrides in [{'sub':'intruder'},{'aud':'https://another.example.com'},{'iss':'https://another.example.com'},{'scope':'unrelated'},{'exp':int(time.time())-120}]:assert auth(**overrides)['isError']
     md=client.get('/.well-known/oauth-protected-resource/mcp').json();assert md['resource']==c.base+'/mcp' and md['authorization_servers']==[c.issuer]
 
